@@ -1,0 +1,1 @@
+{"probe":"janet-json","env":"janet (модуль json отсутствует в системе, jpm нет — стандартного JSON в поставке janet нет; третьесторонний модуль не ставился)","status":"not-supported"}

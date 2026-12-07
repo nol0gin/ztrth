@@ -23,6 +23,35 @@ L3  CLI        encode / decode / inventory / check
 
 The frame, not JSON, is the heart. JSON is one projection of it.
 
+## Which lane do I need? (read this first)
+
+| your boundary | honest already? | use |
+|---|---|---|
+| text / JSON-ish (python, js, pg, julia, nim, php, …) | no — signs die, classes substitute | **ztwire**: `@zt:` markers through the text stream |
+| binary (CBOR, MessagePack, your own pipes) | mostly yes | **ZT-WIRE frame**: `libzt.a`, `include/ztframe.h` — move bits, tag specials |
+| measuring a runtime you just met | — | **probes + judge**: run `probes/<lang>` on `vectors.json`, verdicts from the C core |
+
+Two lanes, one classification core. A carrier never needs new markers — only a new probe.
+
+## Recipes: where ztwire plugs into your stack
+
+- **python**: `text = json.dumps(obj)` → `ztwire encode --dialect=py` → boundary →
+  `ztwire decode --target=py` → `json.loads`. The py dialect already accepts
+  `NaN/Infinity/-Infinity` (and `Inf/-Inf` for the julia/R habit).
+- **js/node**: the loss happens *inside* `JSON.stringify` (`-0 → "0"`, `NaN → null`) —
+  encode must run before it, via a replacer:
+  `JSON.stringify(obj, (k,v) => typeof v === "number" && !Number.isFinite(v) || Object.is(v,-0)
+  ? markerFor(v) : v)` — or move the crossing to text you already have. (Full recipe:
+  docs/AUDIT_7_12.md §3, backlog #20.)
+- **PostgreSQL**: keep `json`, not `jsonb`, on specials columns (jsonb drops `-0` into
+  numeric); for Inf/NaN use the float8 hex lane from probes/postgres_specials.sql.
+- **julia** (probed 7.12): `-0`/subnormals ride bit-exact; Inf/NaN refuse at
+  serialization by default — pre-encode with `--dialect=py`.
+- **nim** (probed 7.12): `parseFloat` rejects `Infinity`; `NaN` serializes to the
+  *string* `"nan"` (class substitution) — pre-encode, always.
+- **wasm**: f64 lanes are honest; sNaN quiets when packed in JS — use the frame's
+  BITS lane (0x08) for signed NaN.
+
 ## Quick start
 
 ```sh

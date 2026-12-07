@@ -1,34 +1,22 @@
 /*
- * ztwire v2.1 — переносящий кодек ztrth на чистом Си, потоковый.
+ * ztwire_lib — переносящий кодек ztrth: библиотечное ядро (SPEC §8: pure stream
+ * functions). Рефакторинг 7.12 (аудит docs/AUDIT_7_12.md, R2): логика вынесена
+ * из CLI в библиотеку; CLI (tools/ztwire_cli.c) — тонкая обёртка.
  *
  * Принцип (по слову human:nol0gin): «либо железно работает в обе стороны,
  * либо иногда не работает — нам не надо иногда». Поэтому:
  *   - НЕТ разбора в дерево и НЕТ per-value наблюдения в основном пути:
  *     один проход по байтам, normal-числа идут БАЙТ-В-БАЙТ (написание священно);
  *   - спец-значения IEEE-754 binary64 оборачиваются инертными маркерами-строками;
- *   - то, что целевой носитель не может выразить без потери битов или класса,
- *     decode делает ТОЛЬКО по явному флагу downgrade: тихих замен нет;
+ *   - невыразимое decode отказывает вслух (exit 2); тихих замен нет;
  *   - классификация ОДНА — ядро ztrth (src/ztrth.c): кодек не держит свою копию.
  *
- * Режимы:
- *   ztwire encode [--dialect=rfc|py]   спец-числа -> маркеры "@zt:..."
- *   ztwire decode [--target=rfc|py] [--check] [--downgrade]
- *                                      маркеры -> значения/литералы носителя
- *   ztwire inventory [--json]          спец-значения в потоке (диагностика)
- *
- * Маркеры (SPEC_v1 §3): "@zt:+0" "@zt:-0" "@zt:+Inf" "@zt:-Inf"
- *   "@zt:qNaN:<13hex>" "@zt:sNaN:<13hex>" (пейлоад != 0; ТОЛЬКО положительные NaN:
- *   NaN со взведённым знаком обязан ехать "@zt:hex:<16hex>")
- *   "@zt:hex:<16hex>" "@zt:bottom"
- * Пользовательские строки с префиксом "@zt:" экранируются в "@@zt:" (encode)
- * и восстанавливаются (decode) — roundtrip строк полон.
- *
- * Контекст: decode применяет маркеры ТОЛЬКО к строкам-значениям; ключи объектов
- * не заменяются никогда (решение совещания аудит 6.12: дыра протокола закрыта).
- *
- * Exit-коды (контракт для CI): 0 — чисто; 1 — ошибка использования/синтаксиса;
- * 2 — decode-отказ (значение невыразимо) или невалидный маркер;
- * 3 — inventory/check: найдены спец-значения (для гейтов пайплайна).
+ * Правки 7.12 (R3-R5, из аудита):
+ *   - пробелы между строкой-ключом и ':' сохраняются (раньше тихо съедались);
+ *   - py-диалект: унарный '+' перед числом — честный syntax-error (не тихая
+ *     потеря знака); добавлены литералы Inf/-Inf (julia/R-полоса, R4);
+ *   - read_string: проверка realloc (R3);
+ *   - inventory --json несёт "v":ZTWIRE_SPEC_VERSION (R5).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,12 +25,17 @@
 #include <inttypes.h>
 #include <ctype.h>
 
-#include "ztrth.h" /* ядро: zt_class_from_bits, zt_nan_payload — одна правда */
+#include "ztrth.h"    /* ядро: zt_class_from_bits, zt_nan_payload — одна правда */
+#include "ztwire.h"
 
 #define PREFIX "@zt:"
 #define ESCAPED_PREFIX "@@zt:"
 static const size_t PLEN = 4;
 #define MAX_STRING (1u << 20) /* 1 МБ: защита потока от раздувания памяти */
+
+static void die_syntax(const char *msg) {
+    fprintf(stderr, "ztwire: syntax: %s\n", msg);
+}
 
 /* ---------- вывод маркера по битам (классификация из ядра) ---------- */
 static void emit_marker(FILE *out, uint64_t b) {
@@ -67,44 +60,55 @@ static void emit_marker(FILE *out, uint64_t b) {
 }
 
 /* ---------- число-лексер: c0 — первый символ ---------- */
-static void lex_number(FILE *in, FILE *out, int c0, int py) {
+static int lex_number(FILE *in, FILE *out, int c0, int py) {
     char tok[512]; size_t n = 0;
     int c = c0;
 
     if (py && (c == 'N' || c == 'I' || c == '-' || c == '+')) {
         int neg = 0;
         if (c == '-') { neg = 1; c = getc(in); }
-        else if (c == '+') c = getc(in);
+        else if (c == '+') {
+            c = getc(in);
+            /* JSON не знает унарного '+': честный отказ, не тихая потеря знака (R3) */
+            if (c != 'I') { die_syntax("unary '+' before a number is not JSON"); return 1; }
+        }
         if (c == 'N') {
             if (getc(in) == 'a' && getc(in) == 'N') {
                 /* py-литерал NaN = положительный системный qNaN (не 0.0/0.0:
                    на x86-64 SSE тот даёт -NaN, биты fff8...) */
-                emit_marker(out, 0x7FF8000000000000ULL); return;
+                emit_marker(out, 0x7FF8000000000000ULL); return 0;
             }
-            fputs("ztwire: syntax: 'N*' not 'NaN'\n", stderr); exit(1);
+            die_syntax("'N*' is not 'NaN'"); return 1;
         }
         if (c == 'I') {
-            if (getc(in)=='n' && getc(in)=='f' && getc(in)=='i' && getc(in)=='n' &&
-                getc(in)=='i' && getc(in)=='t' && getc(in)=='y') {
-                uint64_t b = neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL;
-                emit_marker(out, b); return;
+            /* "Infinity" (python) или короткое "Inf" (julia/R) — R4 */
+            if (getc(in) != 'n' || getc(in) != 'f') { die_syntax("'I*' is not 'Inf'/'Infinity'"); return 1; }
+            int e1 = getc(in);
+            if (e1 == 'i') { /* Infinity */
+                if (getc(in)!='n' || getc(in)!='i' || getc(in)!='t' || getc(in)!='y') {
+                    die_syntax("'Infi*' is not 'Infinity'"); return 1;
+                }
+            } else if (e1 != EOF) {
+                ungetc(e1, in); /* конец токена после "Inf" */
             }
-            fputs("ztwire: syntax: 'I*' not 'Infinity'\n", stderr); exit(1);
+            uint64_t b = neg ? 0xFFF0000000000000ULL : 0x7FF0000000000000ULL;
+            emit_marker(out, b); return 0;
         }
+        /* '-' без NaN/Inf: обычное число, вернуть минус и lookahead */
         if (neg || !isdigit(c)) { ungetc(c, in); c = '-'; }
     }
 
     tok[n++] = (char)c;
     while ((c = getc(in)) != EOF) {
         if (isdigit(c) || c=='.' || c=='e' || c=='E' || c=='+' || c=='-') {
-            if (n + 1 >= sizeof tok) { fputs("ztwire: number token too long\n", stderr); exit(1); }
+            if (n + 1 >= sizeof tok) { fputs("ztwire: number token too long\n", stderr); return 1; }
             tok[n++] = (char)c;
         } else { ungetc(c, in); break; }
     }
     tok[n] = 0;
     char *end = NULL;
     double d = strtod(tok, &end);
-    if (end != tok + n || n == 0) { fprintf(stderr, "ztwire: bad number '%s'\n", tok); exit(1); }
+    if (end != tok + n || n == 0) { fprintf(stderr, "ztwire: bad number '%s'\n", tok); return 1; }
     uint64_t b; memcpy(&b, &d, 8);
     /* Маркерим только классы, гибнущие хотя бы на одном носителе (матрица потерь):
        -0, ±Inf, NaN. +0/субнормали/normal едут написанием как есть. */
@@ -113,22 +117,28 @@ static void lex_number(FILE *in, FILE *out, int c0, int py) {
         k == ZT_QUIET_NAN || k == ZT_SIGNAL_NAN)
         emit_marker(out, b);
     else fputs(tok, out);
+    return 0;
 }
 
 /* ---------- строка: собрать целиком (без внешних кавычек), с лимитом ---------- */
 static char *read_string(FILE *in, size_t *lenp) {
     size_t cap = 64, n = 0; char *s = malloc(cap);
+    if (!s) { fputs("ztwire: out of memory\n", stderr); exit(1); }
     int escape = 0, c;
     while ((c = getc(in)) != EOF) {
         if (n + 2 >= cap) {
             if (cap >= MAX_STRING) { fputs("ztwire: string over 1 MiB limit\n", stderr); exit(1); }
-            cap *= 2; s = realloc(s, cap);
+            cap *= 2;
+            char *s2 = realloc(s, cap);
+            if (!s2) { free(s); fputs("ztwire: out of memory\n", stderr); exit(1); }
+            s = s2;
         }
         if (escape) { escape = 0; s[n++] = (char)c; continue; }
         if (c == '\\') { escape = 1; s[n++] = (char)c; continue; }
         if (c == '"') { s[n] = 0; if (lenp) *lenp = n; return s; }
         s[n++] = (char)c;
     }
+    free(s);
     fputs("ztwire: unterminated string\n", stderr); exit(1);
 }
 
@@ -199,13 +209,18 @@ refuse:
     return 2;
 }
 
-/* ---------- контекст ключ/значение: строка-ключ = за ней следует ':' ---------- */
-static int string_is_key(FILE *in) {
-    /* подглядываем следующий значимый символ; пробелы возвращаем в поток */
-    int c, saw_ws = 0;
-    while ((c = getc(in)) != EOF && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) saw_ws++;
+/* ---------- контекст ключ/значение, БЕЗ потери байтов (правка R3) ----------
+ * Подглядываем следующий значимый символ; съеденные пробелы запоминаем в ws
+ * (до 255; *stored — сколько реально сохранено) и дописываем их обратно в
+ * вывод ПОСЛЕ строки: байтовый образ не меняется кроме маркеров. */
+static int string_is_key(FILE *in, char *ws, size_t *stored) {
+    size_t n = 0;
+    int c;
+    while ((c = getc(in)) != EOF && (c == ' ' || c == '\t' || c == '\n' || c == '\r')) {
+        if (n < 255) ws[n++] = (char)c;
+    }
     if (c != EOF) ungetc(c, in);
-    if (saw_ws) { /* возвращён только один символ; пробелы допишем ниже */ }
+    *stored = n;
     return c == ':';
 }
 
@@ -217,86 +232,79 @@ static void inventory_number(const char *tok) {
     inv[zt_class_from_bits(b)]++;
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        fputs("usage: ztwire encode|decode|inventory [--dialect=rfc|py] [--target=rfc|py] [--check] [--downgrade] [--json]\n", stderr);
-        return 1;
+/* ================== публичные потоковые функции ================== */
+
+int ztwire_encode(FILE *in, FILE *out, const ztwire_opts *o) {
+    int py = o && o->dialect_py;
+    int c;
+    while ((c = getc(in)) != EOF) {
+        if (c == '"') { char *s = read_string(in, NULL); put_string_encoded(out, s); free(s); }
+        else if (isdigit(c) || c == '-' || (py && (c == 'N' || c == 'I' || c == '+'))) {
+            int r = lex_number(in, out, c, py);
+            if (r) return 1;
+        }
+        else fputc(c, out);
     }
-    const char *mode = argv[1];
-    int py = 0, py_target = 0, downgrade = 0, dry = 0, json_out = 0;
-    for (int i = 2; i < argc; i++) {
-        if (!strcmp(argv[i], "--dialect=py")) py = 1;
-        else if (!strcmp(argv[i], "--dialect=rfc")) py = 0;
-        else if (!strcmp(argv[i], "--target=py")) py_target = 1;
-        else if (!strcmp(argv[i], "--target=rfc")) py_target = 0;
-        else if (!strcmp(argv[i], "--downgrade")) downgrade = 1;
-        else if (!strcmp(argv[i], "--check")) dry = 1;
-        else if (!strcmp(argv[i], "--json")) json_out = 1;
-        else { fprintf(stderr, "ztwire: unknown flag %s\n", argv[i]); return 1; }
+    return 0;
+}
+
+int ztwire_decode(FILE *in, FILE *out, const ztwire_opts *o, int dry) {
+    int py_target = o && o->target_py;
+    int downgrade = o && o->downgrade;
+    char ws[256]; size_t stored = 0;
+    int c, rc = 0;
+    while ((c = getc(in)) != EOF) {
+        if (c == '"') {
+            char *s = read_string(in, NULL);
+            int is_key = string_is_key(in, ws, &stored);
+            if (is_key) {
+                put_string_decoded(out, s);                 /* ключи: только unescape */
+            } else {
+                int r = decode_marker(s, out, py_target, downgrade);
+                if (r == 2) rc = 2;
+                else if (r == 0) put_string_decoded(out, s); /* чужая строка: unescape */
+            }
+            if (stored) fwrite(ws, 1, stored, out);
+            free(s);
+        }
+        else fputc(c, out);
     }
-    FILE *in = stdin;
-    FILE *out = dry ? fopen("/dev/null", "w") : stdout;
-    if (!out) { perror("ztwire"); return 1; }
+    if (dry && rc == 2) fputs("ztwire: --check found refusals\n", stderr);
+    return rc;
+}
+
+int ztwire_inventory(FILE *in, FILE *out, int json_out) {
     int c;
     long rc = 0;
-
-    if (!strcmp(mode, "encode")) {
-        while ((c = getc(in)) != EOF) {
-            if (c == '"') { char *s = read_string(in, NULL); put_string_encoded(out, s); free(s); }
-            else if (isdigit(c) || c == '-' || (py && (c == 'N' || c == 'I' || c == '+')))
-                lex_number(in, out, c, py);
-            else fputc(c, out);
+    memset(inv, 0, sizeof inv);
+    while ((c = getc(in)) != EOF) {
+        if (c == '"') { char *s = read_string(in, NULL); free(s); }
+        else if (isdigit(c) || c == '-' || (c == 'N') || (c == 'I')) {
+            char tok[512]; size_t n = 0; tok[n++] = (char)c;
+            while ((c = getc(in)) != EOF && n < sizeof(tok)-1 &&
+                   (isalnum(c) || c=='.' || c=='e' || c=='E' || c=='+' || c=='-')) tok[n++] = (char)c;
+            tok[n] = 0; if (c != EOF) ungetc(c, in);
+            if (!strcmp(tok, "NaN")) inv[ZT_QUIET_NAN]++;
+            else if (!strcmp(tok, "Infinity")) inv[ZT_POS_INF]++;
+            else if (!strcmp(tok, "-Infinity")) inv[ZT_NEG_INF]++;
+            else inventory_number(tok);
         }
     }
-    else if (!strcmp(mode, "decode")) {
-        while ((c = getc(in)) != EOF) {
-            if (c == '"') {
-                char *s = read_string(in, NULL);
-                int is_key = string_is_key(in);
-                if (is_key) { put_string_decoded(out, s); }        /* ключи: только unescape */
-                else {
-                    int r = decode_marker(s, out, py_target, downgrade);
-                    if (r == 2) rc = 2;
-                    else if (r == 0) put_string_decoded(out, s);   /* чужая строка: unescape */
-                }
-                free(s);
-            }
-            else fputc(c, out);
-        }
+    long dangerous = inv[ZT_NEG_ZERO] + inv[ZT_POS_INF] + inv[ZT_NEG_INF] +
+                     inv[ZT_QUIET_NAN] + inv[ZT_SIGNAL_NAN];
+    if (json_out) {
+        fprintf(out, "{\"v\":%d,\"+0\":%ld,\"-0\":%ld,\"+Inf\":%ld,\"-Inf\":%ld,\"qNaN\":%ld,"
+               "\"sNaN\":%ld,\"subnormal\":%ld,\"normal\":%ld,\"dangerous\":%ld}\n",
+               ZTWIRE_SPEC_VERSION,
+               inv[ZT_POS_ZERO], inv[ZT_NEG_ZERO], inv[ZT_POS_INF], inv[ZT_NEG_INF],
+               inv[ZT_QUIET_NAN], inv[ZT_SIGNAL_NAN], inv[ZT_SUBNORMAL], inv[ZT_NORMAL],
+               dangerous);
+    } else {
+        const char *names[ZT_CLASS_COUNT] =
+            {"normal","+0","-0","+Inf","-Inf","qNaN","sNaN","subnormal","bottom"};
+        for (int i = 0; i < ZT_CLASS_COUNT; i++) if (inv[i]) fprintf(out, "%s %ld\n", names[i], inv[i]);
+        if (dangerous) fprintf(out, "dangerous %ld\n", dangerous);
     }
-    else if (!strcmp(mode, "inventory")) {
-        while ((c = getc(in)) != EOF) {
-            if (c == '"') { char *s = read_string(in, NULL); free(s); }
-            else if (isdigit(c) || c == '-' || (py && (c == 'N' || c == 'I'))) {
-                char tok[512]; size_t n = 0; tok[n++] = (char)c;
-                while ((c = getc(in)) != EOF && n < sizeof(tok)-1 &&
-                       (isalnum(c) || c=='.' || c=='e' || c=='E' || c=='+' || c=='-')) tok[n++] = (char)c;
-                tok[n] = 0; if (c != EOF) ungetc(c, in);
-                if (!strcmp(tok, "NaN")) inv[ZT_QUIET_NAN]++;
-                else if (!strcmp(tok, "Infinity")) inv[ZT_POS_INF]++;
-                else if (!strcmp(tok, "-Infinity")) inv[ZT_NEG_INF]++;
-                else inventory_number(tok);
-            }
-        }
-        long dangerous = inv[ZT_NEG_ZERO] + inv[ZT_POS_INF] + inv[ZT_NEG_INF] +
-                         inv[ZT_QUIET_NAN] + inv[ZT_SIGNAL_NAN];
-        if (json_out) {
-            printf("{\"+0\":%ld,\"-0\":%ld,\"+Inf\":%ld,\"-Inf\":%ld,\"qNaN\":%ld,"
-                   "\"sNaN\":%ld,\"subnormal\":%ld,\"normal\":%ld,\"dangerous\":%ld}\n",
-                   inv[ZT_POS_ZERO], inv[ZT_NEG_ZERO], inv[ZT_POS_INF], inv[ZT_NEG_INF],
-                   inv[ZT_QUIET_NAN], inv[ZT_SIGNAL_NAN], inv[ZT_SUBNORMAL], inv[ZT_NORMAL],
-                   dangerous);
-        } else {
-            const char *names[ZT_CLASS_COUNT] =
-                {"normal","+0","-0","+Inf","-Inf","qNaN","sNaN","subnormal","bottom"};
-            for (int i = 0; i < ZT_CLASS_COUNT; i++) if (inv[i]) printf("%s %ld\n", names[i], inv[i]);
-            if (dangerous) printf("dangerous %ld\n", dangerous);
-        }
-        if (dangerous) rc = 3;
-    }
-    else { fprintf(stderr, "ztwire: unknown mode '%s'\n", mode); if (dry) fclose(out); return 1; }
-
-    if (dry && rc == 2) fputs("ztwire: --check found refusals\n", stderr);
-    if (dry) fclose(out);
+    if (dangerous) rc = 3;
     return (int)rc;
 }

@@ -1,0 +1,37 @@
+{"probe":"nim-json","env":"nim 2.2.10, stdlib json"}
+{"probe":"nim-json","vector":"p0","case":"S1-parse","input":"0","output":"0000000000000000","class_out":"+0","status":"ok"}
+{"probe":"nim-json","vector":"p0","case":"S2-serialize","input":"0000000000000000","output":"0.0","status":"ok"}
+{"probe":"nim-json","vector":"p0","case":"S3-roundtrip","input":"0000000000000000","output":"0000000000000000","status":"ok","bits_equal":true}
+{"probe":"nim-json","vector":"p0","case":"S4-compare","input":"0","output":"true","signbit":"false","status":"ok"}
+{"probe":"nim-json","vector":"n0","case":"S1-parse","input":"-0","output":"8000000000000000","class_out":"-0","status":"ok"}
+{"probe":"nim-json","vector":"n0","case":"S2-serialize","input":"8000000000000000","output":"-0.0","status":"ok"}
+{"probe":"nim-json","vector":"n0","case":"S3-roundtrip","input":"8000000000000000","output":"8000000000000000","status":"ok","bits_equal":true}
+{"probe":"nim-json","vector":"n0","case":"S4-compare","input":"-0","output":"true","signbit":"true","status":"ok"}
+{"probe":"nim-json","vector":"pinf","case":"S1-parse","input":"Infinity","output":"invalid float: Infinity","status":"error"}
+{"probe":"nim-json","vector":"pinf","case":"S3-roundtrip","input":"Infinity","output":"refused-at-parse","status":"error"}
+{"probe":"nim-json","vector":"ninf","case":"S1-parse","input":"-Infinity","output":"invalid float: -Infinity","status":"error"}
+{"probe":"nim-json","vector":"ninf","case":"S3-roundtrip","input":"-Infinity","output":"refused-at-parse","status":"error"}
+{"probe":"nim-json","vector":"qnan0","case":"S1-parse","input":"NaN","output":"7ff8000000000000","class_out":"qNaN","status":"ok"}
+{"probe":"nim-json","vector":"qnan0","case":"S2-serialize","input":"7ff8000000000000","output":"\"nan\"","status":"ok"}
+{"probe":"nim-json","vector":"qnan0","case":"S3-roundtrip","input":"\"nan\"","output":"kind=JString","status":"error"}
+{"probe":"nim-json","vector":"qnan42","case":"S1-parse","input":"NaN","output":"7ff8000000000000","class_out":"qNaN","status":"ok"}
+{"probe":"nim-json","vector":"qnan42","case":"S2-serialize","input":"7ff8000000000000","output":"\"nan\"","status":"ok"}
+{"probe":"nim-json","vector":"qnan42","case":"S3-roundtrip","input":"\"nan\"","output":"kind=JString","status":"error"}
+{"probe":"nim-json","vector":"snan1","case":"S1-parse","input":"NaN","output":"7ff8000000000000","class_out":"qNaN","status":"ok"}
+{"probe":"nim-json","vector":"snan1","case":"S2-serialize","input":"7ff8000000000000","output":"\"nan\"","status":"ok"}
+{"probe":"nim-json","vector":"snan1","case":"S3-roundtrip","input":"\"nan\"","output":"kind=JString","status":"error"}
+{"probe":"nim-json","vector":"submin","case":"S1-parse","input":"5e-324","output":"0000000000000001","class_out":"subnormal","status":"ok"}
+{"probe":"nim-json","vector":"submin","case":"S2-serialize","input":"0000000000000001","output":"5e-324","status":"ok"}
+{"probe":"nim-json","vector":"submin","case":"S3-roundtrip","input":"0000000000000001","output":"0000000000000001","status":"ok","bits_equal":true}
+{"probe":"nim-json","vector":"submax","case":"S1-parse","input":"2.2250738585072011e-308","output":"000fffffffffffff","class_out":"subnormal","status":"ok"}
+{"probe":"nim-json","vector":"submax","case":"S2-serialize","input":"000fffffffffffff","output":"2.225073858507201e-308","status":"ok"}
+{"probe":"nim-json","vector":"submax","case":"S3-roundtrip","input":"000fffffffffffff","output":"000fffffffffffff","status":"ok","bits_equal":true}
+{"probe":"nim-json","vector":"subneg","case":"S1-parse","input":"-5e-324","output":"8000000000000001","class_out":"subnormal","status":"ok"}
+{"probe":"nim-json","vector":"subneg","case":"S2-serialize","input":"8000000000000001","output":"-5e-324","status":"ok"}
+{"probe":"nim-json","vector":"subneg","case":"S3-roundtrip","input":"8000000000000001","output":"8000000000000001","status":"ok","bits_equal":true}
+{"probe":"nim-json","vector":"norm1","case":"S1-parse","input":"1.0","output":"3ff0000000000000","class_out":"normal","status":"ok"}
+{"probe":"nim-json","vector":"norm1","case":"S2-serialize","input":"3ff0000000000000","output":"1.0","status":"ok"}
+{"probe":"nim-json","vector":"norm1","case":"S3-roundtrip","input":"3ff0000000000000","output":"3ff0000000000000","status":"ok","bits_equal":true}
+{"probe":"nim-json","vector":"normmin","case":"S1-parse","input":"2.2250738585072014e-308","output":"0010000000000000","class_out":"normal","status":"ok"}
+{"probe":"nim-json","vector":"normmin","case":"S2-serialize","input":"0010000000000000","output":"2.2250738585072014e-308","status":"ok"}
+{"probe":"nim-json","vector":"normmin","case":"S3-roundtrip","input":"0010000000000000","output":"0010000000000000","status":"ok","bits_equal":true}
