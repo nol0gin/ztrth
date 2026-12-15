@@ -123,6 +123,7 @@ int zt_frame_get(zt_reader *r, zt_value *out)
     /* QUIET_NAN / SIGNAL_NAN: 7-byte payload body */
     {
         uint64_t p = get_u56(r->p);
+        if (p >> 51) return -1; /* payload is 51 bits: quiet and spare bits must be 0 */
         if (tag == ZT_F_SIGNAL_NAN && p == 0) return -1; /* +Inf bits */
         r->p += 7;
         out->tag = tag;

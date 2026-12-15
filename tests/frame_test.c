@@ -89,6 +89,17 @@ static void refusal_cases(void)
     uint8_t fake[9] = { ZT_F_FLOAT64, 0x7F, 0xF0, 0,0,0,0,0,0 };
     CHECK(zt_frame_canonical(fake, sizeof fake) == 0, "fake FLOAT64 not canonical");
 
+    /* NaN payload is 51 bits: the quiet bit or spare bits in the 7-byte body
+       would give a second image of qNaN, an sNaN tag on qNaN bits, or +Inf */
+    uint8_t q51[8] = { ZT_F_QUIET_NAN, 0x08, 0,0,0,0,0,0 };
+    CHECK(zt_frame_canonical(q51, sizeof q51) == 0, "qNaN payload with quiet bit not canonical");
+    uint8_t s51[8] = { ZT_F_SIGNAL_NAN, 0x08, 0,0,0,0,0,1 };
+    CHECK(zt_frame_canonical(s51, sizeof s51) == 0, "sNaN payload with quiet bit not canonical");
+    uint8_t sinf[8] = { ZT_F_SIGNAL_NAN, 0xF0, 0,0,0,0,0,0 };
+    CHECK(zt_frame_canonical(sinf, sizeof sinf) == 0, "sNaN payload with spare bits only not canonical");
+    uint8_t qmax[8] = { ZT_F_QUIET_NAN, 0x07, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
+    CHECK(zt_frame_canonical(qmax, sizeof qmax) == 1, "max 51-bit qNaN payload canonical");
+
     /* overflow: cap too small */
     n = zt_frame_put(buf, 2, ZT_F_FLOAT64, 0x3FF0000000000000ull);
     CHECK(n == 0, "small cap refused");
