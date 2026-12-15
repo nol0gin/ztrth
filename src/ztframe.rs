@@ -129,6 +129,8 @@ impl<'a> ZtReader<'a> {
             tag::FLOAT64 if !matches!(classify(bits), Class::Normal | Class::Subnormal) => {
                 return Err(())
             }
+            // payload is 51 bits: the 4 spare bits and the quiet bit must be 0
+            tag::QUIET_NAN | tag::SIGNAL_NAN if payload >> 51 != 0 => return Err(()),
             tag::SIGNAL_NAN if payload == 0 => return Err(()),
             tag::BITS
                 if !matches!(classify(bits), Class::QNaN | Class::SNaN) || (bits >> 63) == 0 =>
@@ -290,6 +292,15 @@ mod tests {
             let mut r = ZtReader::new(&junk);
             let _ = r.next();
         }
+    }
+
+    #[test]
+    fn refuses_wide_nan_payload() {
+        // payload is 51 bits: quiet bit or spare bits in the 7-byte body are not canonical
+        assert!(!frame_canonical(&[tag::QUIET_NAN, 0x08, 0, 0, 0, 0, 0, 0]));
+        assert!(!frame_canonical(&[tag::SIGNAL_NAN, 0x08, 0, 0, 0, 0, 0, 1]));
+        assert!(!frame_canonical(&[tag::SIGNAL_NAN, 0xF0, 0, 0, 0, 0, 0, 0]));
+        assert!(frame_canonical(&[tag::QUIET_NAN, 0x07, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]));
     }
 
     #[test]
